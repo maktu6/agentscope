@@ -12,6 +12,7 @@ from unittest.mock import patch
 from agentscope.app.workspace_manager import LocalWorkspaceManager
 from agentscope.agent import ContextConfig, ReActConfig
 from agentscope.app._service import ChatService
+from agentscope.app._bus_ops import deliver_to_inbox
 from agentscope.app._manager import CancelDispatcher, ChatRunRegistry
 from agentscope.app.message_bus import InMemoryMessageBus, MessageBusKeys
 from agentscope.app.storage import (
@@ -390,6 +391,122 @@ class TestChatServiceSessionLock(IsolatedAsyncioTestCase):
                 ("B:start", True),
                 ("B:end", True),
             ],
+        )
+
+    async def test_inbox_lease_stops_before_persistence(self) -> None:
+        """Normal and cancelled service runs stop heartbeating under lock."""
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                await self._check_inbox_lease_cleanup(cancel)
+
+    async def _check_inbox_lease_cleanup(self, cancel: bool) -> None:
+        """Drive a run to the hand-off and observe its first checkpoint."""
+        agent = AgentRecord(
+            id="agent-1",
+            user_id="user-1",
+            data=AgentData(name="agent"),
+        )
+        session = SessionRecord(
+            id="session-1",
+            user_id=agent.user_id,
+            agent_id=agent.id,
+            config=SessionConfig(
+                workspace_id="workspace-1",
+                chat_model_config=ChatModelConfig(
+                    type="test",
+                    credential_id="c",
+                    model="m",
+                    parameters={},
+                ),
+            ),
+        )
+        namespace = MessageBusKeys.inbox_consumer(session.id)
+        field = MessageBusKeys.INBOX_CONSUMER_FIELD
+
+        bus = _ContendedBus()
+        controller = _AgentController(bus)
+        service = ChatService(
+            _Storage(session),
+            _WorkspaceManager("."),
+            object(),
+            object(),
+            bus,
+            _Access(agent),
+            custom_agent_cls=_agent_class(controller),
+        )
+        checkpoints: list[tuple[bool, bool, str | None]] = []
+
+        async def checkpoint(*_args: object, **_kw: object) -> None:
+            checkpoints.append(
+                (
+                    bus._test_lock.locked(),
+                    heartbeat.done(),
+                    await bus.registry_get(namespace, field),
+                ),
+            )
+
+        with (
+            patch(
+                "agentscope.app._service._chat.get_model",
+                _get_model,
+            ),
+            patch(
+                "agentscope.app._service._chat.get_toolkit",
+                _get_toolkit,
+            ),
+            patch.object(service, "_save_checkpoint", checkpoint),
+        ):
+            task = asyncio.create_task(
+                service._run_impl(
+                    agent.user_id,
+                    session.id,
+                    agent.id,
+                    None,
+                ),
+            )
+            try:
+                await asyncio.wait_for(
+                    controller.first_running.wait(),
+                    1,
+                )
+                (heartbeat,) = [
+                    item
+                    for item in asyncio.all_tasks()
+                    if item.get_name()
+                    == f"inbox-consumer-heartbeat:{session.id}"
+                ]
+                self.assertIsNotNone(
+                    await bus.registry_get(namespace, field),
+                )
+                if cancel:
+                    await deliver_to_inbox(
+                        bus,
+                        user_id=agent.user_id,
+                        agent_id=agent.id,
+                        session_id=session.id,
+                        payload={"type": "hint", "hint": "pending"},
+                    )
+                    self.assertEqual(
+                        await bus.queue_drain(
+                            MessageBusKeys.wakeup_queue(),
+                        ),
+                        [],
+                    )
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 1)
+                else:
+                    controller.bus.second_attempted.set()
+                    await asyncio.wait_for(task, 1)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual(checkpoints, [(True, True, None)])
+        self.assertEqual(
+            len(await bus.queue_drain(MessageBusKeys.wakeup_queue())),
+            int(cancel),
         )
 
     async def test_waiter_loads_state_persisted_by_preceding_holder(

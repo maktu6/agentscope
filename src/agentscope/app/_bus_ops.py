@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from asyncio import sleep
 from time import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
@@ -1713,7 +1714,7 @@ async def _notify_chat_queue_changed(
 
 # ── session inbox hand-off ─────────────────────────────────────────────
 #
-# Three helpers implementing one protocol, whose only job is to make
+# These helpers implement one protocol, whose only job is to make
 # sure a payload pushed to a session inbox is always consumed by *some*
 # run rather than sitting there until the next user turn.
 #
@@ -1731,8 +1732,6 @@ async def _notify_chat_queue_changed(
 # Whichever runs first, the entry is covered. Producer first → the
 # consumer's drain sees the entry and keeps going. Consumer first →
 # the flag is already clear, so the producer enqueues a wake-up.
-# Because the wake-up is only produced when no consumer is registered,
-# it never spawns a run that has nothing to do.
 
 
 async def deliver_to_inbox(
@@ -1785,8 +1784,8 @@ async def register_inbox_consumer(bus: "MessageBus", session_id: str) -> None:
     after this point relies on this run draining the entry rather than
     enqueueing its own wake-up.
 
-    The flag carries the same lease as a chat run, so a process that
-    dies mid-run stops suppressing wake-ups once the lease expires.
+    This is a one-shot registration. Use :func:`inbox_consumer_lease`
+    for runs that need to renew their registration.
 
     Args:
         bus (`MessageBus`):
@@ -1800,6 +1799,98 @@ async def register_inbox_consumer(bus: "MessageBus", session_id: str) -> None:
         "1",
         ttl_secs=MessageBusKeys.SESSION_RUN_TTL_SECS,
     )
+
+
+async def _renew_inbox_consumer(
+    bus: MessageBus,
+    session_id: str,
+    token: str,
+    ttl_secs: int,
+) -> None:
+    """Refresh only the registration owned by this run."""
+    namespace = MessageBusKeys.inbox_consumer(session_id)
+    field = MessageBusKeys.INBOX_CONSUMER_FIELD
+    interval = ttl_secs / 2
+    delay = interval
+    while True:
+        await sleep(delay)
+        try:
+            renewed = await bus.registry_set_if(
+                namespace,
+                field,
+                token,
+                expected=token,
+                ttl_secs=ttl_secs,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to renew inbox consumer lease for %s: %s",
+                session_id,
+                exc,
+            )
+            # A second half-TTL wait can take us past the last expiry.
+            delay = min(5.0, ttl_secs / 6)
+        else:
+            if not renewed:
+                return
+            delay = interval
+
+
+@asynccontextmanager
+async def inbox_consumer_lease(
+    bus: MessageBus,
+    session_id: str,
+) -> AsyncGenerator[None, None]:
+    """Register and renew an inbox consumer while the session lock is held.
+
+    The caller owns the inbox hand-off: release an empty inbox with
+    :func:`has_pending_inbox_or_release`, or stop renewal and call
+    :func:`abandon_inbox_consumer` if the run will not drain it.
+
+    Args:
+        bus (`MessageBus`):
+            The application message bus.
+        session_id (`str`):
+            The session being consumed.
+    """
+    namespace = MessageBusKeys.inbox_consumer(session_id)
+    field = MessageBusKeys.INBOX_CONSUMER_FIELD
+    token = uuid.uuid4().hex
+    ttl_secs = MessageBusKeys.SESSION_RUN_TTL_SECS
+
+    # Set the marker and its expiry atomically. An old marker may expire
+    # between the read and the CAS; retry only against an empty slot.
+    previous = await bus.registry_get(namespace, field)
+    registered = await bus.registry_set_if(
+        namespace,
+        field,
+        token,
+        expected=previous,
+        ttl_secs=ttl_secs,
+    )
+    if not registered and previous is not None:
+        registered = await bus.registry_set_if(
+            namespace,
+            field,
+            token,
+            expected=None,
+            ttl_secs=ttl_secs,
+        )
+    if not registered:
+        # A client replay after a lost response can report a mismatch
+        # even though the first attempt installed our token.
+        if await bus.registry_get(namespace, field) != token:
+            raise RuntimeError("Inbox consumer registration changed")
+
+    heartbeat = asyncio.create_task(
+        _renew_inbox_consumer(bus, session_id, token, ttl_secs),
+        name=f"inbox-consumer-heartbeat:{session_id}",
+    )
+    try:
+        yield
+    finally:
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
 
 
 async def has_pending_inbox_or_release(
